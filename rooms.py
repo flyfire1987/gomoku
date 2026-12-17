@@ -330,6 +330,16 @@ async def disconnect(sid):
             room["guest_connected"] = False
             if room["host_sid"]:
                 await sio.emit("opponent_disconnected", {"reason": "guest"}, to=room["host_sid"])
+        else:
+            continue
+        # 有人掉线 -> 任何待处理的悔棋/重开请求都无人应答了, 必须清掉,
+        # 否则发起方会被 "有未处理的请求" 永久挡住 -> 整局冻结。 (2026-12-17 修)
+        if room["pending_undo"] is not None:
+            room["pending_undo"] = None
+            print(f"[room {rid}] 掉线, 已清除 pending_undo")
+        if room["pending_restart"] is not None:
+            room["pending_restart"] = None
+            print(f"[room {rid}] 掉线, 已清除 pending_restart")
 
 
 @sio.event
@@ -396,7 +406,7 @@ async def join_room(sid, data):
 @sio.event
 async def move(sid, data):
     x, y = (data or {}).get("x"), (data or {}).get("y")
-    if x is None or y is None or not (0 <= x < 15 and 0 <= y < 15):
+    if x is None or y is None or not (0 <= x < e.BOARD_SIZE and 0 <= y < e.BOARD_SIZE):
         await sio.emit("move_error", {"msg": "坐标无效"}, to=sid)
         return
     # 找房间
@@ -483,16 +493,20 @@ async def undo_request(sid, data):
         await sio.emit("undo_error", {"msg": "已有待处理的悔棋请求"}, to=sid)
         return
 
-    # 记录请求, 通知对方
-    room["pending_undo"] = color
+    # 先确认对方在线, 再登记请求
+    # (2026-12-17 修: 原先先置 pending_undo 再判断对方是否在线,
+    #  对方离线时只发了 undo_error 却把 pending_undo 留在房里,
+    #  之后任何落子都被 "有未处理的请求" 挡住 -> 整局永久冻结)
     other = e.opponent(color)
     other_sid = room["host_sid"] if other == e.BLACK else room["guest_sid"]
-    if other_sid and (room["host_connected"] if other == e.BLACK else room["guest_connected"]):
-        await sio.emit("undo_requested", {
-            "from_color": color,
-        }, to=other_sid, namespace="/")
-    else:
+    other_online = bool(other_sid) and (room["host_connected"] if other == e.BLACK else room["guest_connected"])
+    if not other_online:
         await sio.emit("undo_error", {"msg": "对方已离线，无法悔棋"}, to=sid)
+        return
+    room["pending_undo"] = color
+    await sio.emit("undo_requested", {
+        "from_color": color,
+    }, to=other_sid, namespace="/")
 
 
 @sio.event
@@ -565,11 +579,16 @@ async def restart_request(sid, data):
         return
     if room["pending_restart"] is not None:
         return  # 已申请过
-    room["pending_restart"] = color
     other = e.opponent(color)
     other_sid = room["host_sid"] if other == e.BLACK else room["guest_sid"]
-    if other_sid and (room["host_connected"] if other == e.BLACK else room["guest_connected"]):
-        await sio.emit("restart_requested", {"from_color": color}, to=other_sid, namespace="/")
+    other_online = bool(other_sid) and (room["host_connected"] if other == e.BLACK else room["guest_connected"])
+    if not other_online:
+        # (2026-12-17 修) 对方离线时不能留下 pending_restart,
+        # 否则发起方会被 "有未处理的请求" 永久挡住
+        await sio.emit("restart_error", {"msg": "对方已离线，无法重开"}, to=sid)
+        return
+    room["pending_restart"] = color
+    await sio.emit("restart_requested", {"from_color": color}, to=other_sid, namespace="/")
 
 
 @sio.event
